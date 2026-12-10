@@ -3,7 +3,8 @@
 import logging
 import os
 import numpy as np
-import tensorflow as tf
+import tensorflow.compat.v1 as tf
+from src.models import seq2seq_ops
 import time
 from src.models.data_manager import DataManager
 
@@ -101,7 +102,7 @@ class SeqToSeqModel:
                 mask = tf.sequence_mask(output_sequence_length, self.max_sequence_length, dtype=tf.float32)
 
                 # Loss function
-                cost = tf.contrib.seq2seq.sequence_loss(
+                cost = seq2seq_ops.sequence_loss(
                     train_logits,
                     targets,
                     mask)
@@ -299,9 +300,9 @@ class SeqToSeqModel:
             self.model_graph_vars(data_manager)
 
             # Create Encoder
-            encoder_output, encoder_state = self._get_encoder(input_data, input_sequence_length)
+            encoder_output, encoder_state = self._get_encoder(input_data, input_sequence_length, training=False)
 
-            # Create Decoder for Training
+            # Create Decoder for Inference
             infer_logits = self._get_decoder_infer(
                 encoder_output, encoder_state, input_sequence_length, data_manager)
 
@@ -361,9 +362,9 @@ class SeqToSeqModel:
         self.model_graph_vars(data_manager)
 
         # Create Encoder
-        encoder_output, encoder_state = self._get_encoder(input_data, input_sequence_length)
+        encoder_output, encoder_state = self._get_encoder(input_data, input_sequence_length, training=False)
 
-        # Create Decoder for Training
+        # Create Decoder for Beam Search
         beam_output = self._get_decoder_infer_beam(
             encoder_output, encoder_state, input_sequence_length, data_manager)
 
@@ -479,80 +480,24 @@ class SeqToSeqModel:
 
         return dec_input
 
-    def decode(self, vocab_size, input_sequence_length, encoder_output, encoder_state, helper, scope, reuse=None):
+    def _decoder_initial_state(self, encoder_state):
+        """Decoder starts from the forward encoder state of each layer."""
+        return tuple(encoder_state[0][layer_id] for layer_id in range(self.num_layers))
 
-        with tf.variable_scope(scope, reuse=reuse):
-            lstm = tf.contrib.rnn.BasicLSTMCell(self.rnn_size)
-            drop = tf.contrib.rnn.DropoutWrapper(lstm, input_keep_prob=self.keep_probability)
-            dec_cell = tf.contrib.rnn.MultiRNNCell([drop] * self.num_layers)
+    # Note: the original TF 1.13 model wrapped the decoder in tf.contrib.seq2seq.AttentionWrapper with
+    # cell_input_fn=lambda inputs, attention: inputs and output_attention=False, so the attention context
+    # never reached the decoder's inputs or outputs. It is omitted here; the model's outputs are unchanged.
 
-            # alternatively concat forward and backward states
-            bi_encoder_state = []
-            for layer_id in range(self.num_layers):
-                bi_encoder_state.append(encoder_state[0][layer_id])  # forward
-                # bi_encoder_state.append(encoder_state[1][layer_id])  # backward
-
-            bi_encoder_state = tuple(bi_encoder_state)
-
-            # Create Attention Mechanism
-            attention_mechanism = tf.contrib.seq2seq.BahdanauAttention(
-                num_units=self.rnn_size,
-                memory=tf.concat(encoder_output, -1),
-                memory_sequence_length=input_sequence_length)
-
-            # # Function to combine inputs and attention
-            # def add_attention(inputs, attention):
-            #     f, b = tf.split(value=attention, num_or_size_splits=2, axis=tf.constant(1, dtype=tf.int32))
-            #     return tf.multiply(inputs, tf.add(f, b))
-
-            attn_cell = tf.contrib.seq2seq.AttentionWrapper(
-                dec_cell,
-                attention_mechanism,
-                cell_input_fn=lambda inputs, attention: inputs,
-                output_attention=False)
-
-            attention_zero = attn_cell.zero_state(
-                batch_size=self.batch_size,
-                dtype=tf.float32).clone(cell_state=bi_encoder_state)
-
-            projection_layer = tf.layers.Dense(vocab_size, use_bias=True, bias_initializer=tf.zeros_initializer())
-
-            decoder = tf.contrib.seq2seq.BasicDecoder(
-                cell=attn_cell,
-                helper=helper,
-                initial_state=attention_zero,
-                output_layer=projection_layer
-            )
-
-            final_outputs, _final_state, _final_sequence_lengths = tf.contrib.seq2seq.dynamic_decode(
-                decoder=decoder,
-                impute_finished=True,
-                maximum_iterations=self.max_sequence_length
-            )
-
-            logits = final_outputs.rnn_output
-
-            return logits
-
-    def _get_encoder(self, input_data, input_sequence_length):
-        """Creates an encoder instance"""
+    def _get_encoder(self, input_data, input_sequence_length, training=True):
+        """Creates a bidirectional multi-layer LSTM encoder."""
 
         graph = tf.get_default_graph()
         enc_embeddings = graph.get_tensor_by_name('Embeddings/Input_Embeddings:0')
         enc_embed_input = tf.nn.embedding_lookup(enc_embeddings, input_data)
 
-        lstm = tf.contrib.rnn.BasicLSTMCell(self.rnn_size)
-        drop = tf.contrib.rnn.DropoutWrapper(lstm, input_keep_prob=self.keep_probability)
-        enc_cell = tf.contrib.rnn.MultiRNNCell([drop] * self.num_layers)
-
-        enc_output, enc_state = tf.nn.bidirectional_dynamic_rnn(
-            cell_fw=enc_cell,
-            cell_bw=enc_cell,
-            sequence_length=input_sequence_length,
-            inputs=enc_embed_input,
-            dtype=tf.float32)
-
-        return enc_output, enc_state
+        return seq2seq_ops.bidirectional_encoder(
+            enc_embed_input, input_sequence_length, self.rnn_size, self.num_layers,
+            self.keep_probability if training else None)
 
     def _get_decoder_train(self, target_data, encoder_output, encoder_state, input_sequence_length,
                            data_manager: DataManager):
@@ -567,122 +512,41 @@ class SeqToSeqModel:
         dec_embeddings = graph.get_tensor_by_name('Embeddings/Output_Embeddings:0')
         dec_embed_input = tf.nn.embedding_lookup(dec_embeddings, dec_input)
 
-        sequence_lengths = tf.fill([self.batch_size], self.max_sequence_length)
-
-        train_helper = tf.contrib.seq2seq.TrainingHelper(dec_embed_input, sequence_lengths)
-
-        with tf.variable_scope("decoding"):
-
-            train_logits = self.decode(
-                answers_vocab_size, input_sequence_length, encoder_output, encoder_state, train_helper, 'decoding')
-
-        return train_logits
+        return seq2seq_ops.decode_train(
+            dec_embed_input, self._decoder_initial_state(encoder_state), self.rnn_size,
+            self.keep_probability, answers_vocab_size, 'decoding')
 
     def _get_decoder_infer(self, encoder_output, encoder_state, input_sequence_length, data_manager: DataManager):
         """Gets a decoder for inferring a single result."""
 
         vocab_to_int = data_manager.questions_vocab_to_int
         start_of_sequence_id = vocab_to_int['<GO>']
-        answers_vocab_size = len(data_manager.answers_vocab_to_int)
-
-        start_tokens = tf.fill([self.batch_size], start_of_sequence_id)
         end_of_sequence_id = vocab_to_int['<EOS>']
+        answers_vocab_size = len(data_manager.answers_vocab_to_int)
 
         graph = tf.get_default_graph()
         dec_embeddings = graph.get_tensor_by_name('Embeddings/Output_Embeddings:0')
 
-        infer_helper = tf.contrib.seq2seq.GreedyEmbeddingHelper(dec_embeddings,
-                                                                start_tokens=tf.to_int32(start_tokens),
-                                                                end_token=end_of_sequence_id)
-
-        with tf.variable_scope("decoding", reuse=tf.AUTO_REUSE):
-
-            infer_logits = self.decode(
-                answers_vocab_size, input_sequence_length, encoder_output, encoder_state, infer_helper, 'decoding',
-                reuse=tf.AUTO_REUSE)
-
-        return infer_logits
-
-    def decode_beam(self, vocab_size, input_sequence_length, encoder_output, encoder_state,
-                    dec_embeddings, start_token, end_token, scope, reuse=None):
-
-        beam_width = self.beam_width
-
-        with tf.variable_scope(scope, reuse=reuse):
-            lstm = tf.contrib.rnn.BasicLSTMCell(self.rnn_size)
-            drop = tf.contrib.rnn.DropoutWrapper(lstm, input_keep_prob=self.keep_probability)
-            dec_cell = tf.contrib.rnn.MultiRNNCell([drop] * self.num_layers)
-
-            # alternatively concat forward and backward states
-            bi_encoder_state = []
-            for layer_id in range(self.num_layers):
-                bi_encoder_state.append(encoder_state[0][layer_id])  # forward
-                # bi_encoder_state.append(encoder_state[1][layer_id])  # backward
-
-            bi_encoder_state = tuple(bi_encoder_state)
-
-            tiled_encoder_outputs = tf.contrib.seq2seq.tile_batch(tf.concat(encoder_output, -1), multiplier=beam_width)
-            tiled_encoder_state = tf.contrib.seq2seq.tile_batch(bi_encoder_state, multiplier=beam_width)
-            tiled_sequence_length = tf.contrib.seq2seq.tile_batch(input_sequence_length, multiplier=beam_width)
-
-            # Create Attention Mechanism
-            attention_mechanism = tf.contrib.seq2seq.BahdanauAttention(
-                num_units=self.rnn_size,
-                memory=tiled_encoder_outputs,
-                memory_sequence_length=tiled_sequence_length)
-
-            # # Function to combine inputs and attention
-            # def add_attention(inputs, attention):
-            #     f, b = tf.split(value=attention, num_or_size_splits=2, axis=tf.constant(1, dtype=tf.int32))
-            #     return tf.multiply(inputs, tf.add(f, b))
-
-            attn_cell = tf.contrib.seq2seq.AttentionWrapper(
-                dec_cell,
-                attention_mechanism,
-                cell_input_fn=lambda inputs, attention: inputs,
-                output_attention=False)
-
-            attention_zero = attn_cell.zero_state(
-                batch_size=self.batch_size * beam_width,
-                dtype=tf.float32).clone(cell_state=tiled_encoder_state)
-
-            projection_layer = tf.layers.Dense(vocab_size, use_bias=True, bias_initializer=tf.zeros_initializer())
-
-            # Define a beam-search decoder
-            beam_decoder = tf.contrib.seq2seq.BeamSearchDecoder(
-                cell=attn_cell,
-                embedding=dec_embeddings,
-                start_tokens=tf.fill([self.batch_size], start_token),
-                end_token=end_token,
-                initial_state=attention_zero,
-                beam_width=self.beam_width,
-                output_layer=projection_layer,
-                length_penalty_weight=0.0)
-
-            final_outputs, _final_state, _final_sequence_lengths = tf.contrib.seq2seq.dynamic_decode(
-                decoder=beam_decoder,
-                # impute_finished=True,
-                maximum_iterations=self.max_sequence_length
-            )
-
-            return final_outputs.beam_search_decoder_output
+        return seq2seq_ops.decode_greedy(
+            dec_embeddings, tf.fill([self.batch_size], start_of_sequence_id), end_of_sequence_id,
+            self._decoder_initial_state(encoder_state), self.rnn_size, answers_vocab_size,
+            self.max_sequence_length, 'decoding')
 
     def _get_decoder_infer_beam(self, encoder_output, encoder_state, input_sequence_length, data_manager: DataManager):
         """Gets Decoder for Beam Search."""
 
         vocab_to_int = data_manager.questions_vocab_to_int
         start_of_sequence_id = vocab_to_int['<GO>']
-        answers_vocab_size = len(data_manager.answers_vocab_to_int)
         end_of_sequence_id = vocab_to_int['<EOS>']
+        answers_vocab_size = len(data_manager.answers_vocab_to_int)
 
         graph = tf.get_default_graph()
         dec_embeddings = graph.get_tensor_by_name('Embeddings/Output_Embeddings:0')
 
-        with tf.variable_scope("decoding", reuse=tf.AUTO_REUSE):
-
-            return self.decode_beam(
-                answers_vocab_size, input_sequence_length, encoder_output, encoder_state,
-                dec_embeddings, start_of_sequence_id, end_of_sequence_id, 'decoding', reuse=tf.AUTO_REUSE)
+        return seq2seq_ops.decode_beam(
+            dec_embeddings, tf.fill([self.batch_size], start_of_sequence_id), end_of_sequence_id,
+            self._decoder_initial_state(encoder_state), self.rnn_size, answers_vocab_size,
+            self.max_sequence_length, self.beam_width, 'decoding')
 
     def get_encoded_representation(self, session, encoder_output, input_question, data_manager: DataManager):
         """Gets beam responses for given question."""

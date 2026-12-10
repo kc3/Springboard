@@ -17,11 +17,11 @@ import numpy as np
 import pandas as pd
 from sklearn.base import BaseEstimator, ClassifierMixin
 from sklearn.metrics import make_scorer, log_loss, classification_report, confusion_matrix
-from sklearn.preprocessing import OneHotEncoder
 # from sklearn.utils.multiclass import check_classification_targets
 # from sklearn.utils.validation import check_X_y, check_is_fitted, check_array
 from src.models.data_manager import DataManager
-import tensorflow as tf
+import tensorflow.compat.v1 as tf
+tf.disable_v2_behavior()
 
 #
 # Configure logging
@@ -333,7 +333,7 @@ class RNTN(BaseEstimator, ClassifierMixin):
         :return:
             A loss function used by GridSearchCV to score the models.
         """
-        return make_scorer(self._loss, greater_is_better=False, needs_proba=True)
+        return make_scorer(self._loss, greater_is_better=False, response_method="predict_proba")
 
     def _loss(self, actuals, proba):
         """ Cost function called for computing cross entropy loss using numpy.
@@ -345,10 +345,7 @@ class RNTN(BaseEstimator, ClassifierMixin):
         :return:
             Computed loss
         """
-        encoder = OneHotEncoder(categories=[list(range(self.label_size))], dtype=np.int32)
-        actuals_as_x = np.asarray(actuals).reshape(-1, 1)
-        labels = encoder.fit_transform(actuals_as_x)
-        loss_val = log_loss(actuals, proba, normalize=False, labels=labels)
+        loss_val = log_loss(actuals, proba, normalize=False, labels=list(range(self.label_size)))
         logging.info('Model RNTN _loss() returned {0}.'.format(loss_val))
 
         return loss_val

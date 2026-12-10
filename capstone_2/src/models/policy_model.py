@@ -3,7 +3,8 @@ import logging
 import os
 import numpy as np
 from collections import deque
-import tensorflow as tf
+import tensorflow.compat.v1 as tf
+from src.models import seq2seq_ops
 from src.models.data_manager import DataManager
 from src.models.agent import PolicyAgent
 from src.models.seqtoseq_model import SeqToSeqModel
@@ -185,7 +186,7 @@ class PolicyGradientModel:
                 mask = tf.sequence_mask(output_sequence_length, model.max_sequence_length, dtype=tf.float32)
 
                 # Loss function
-                cost = tf.contrib.seq2seq.sequence_loss(
+                cost = seq2seq_ops.sequence_loss(
                     train_logits,
                     targets,
                     mask)
@@ -206,10 +207,9 @@ class PolicyGradientModel:
             # Train
             questions = model_inputs['request']
             answers = model_inputs['response']
-            rewards = -1*np.multiply(model_inputs['reward'], model_inputs['probability'])
-            l_rewards = rewards.tolist()
-            for i in range(len(l_rewards)):
-                l_rewards[i] = l_rewards[i].tolist()
+            # Responses vary in length, so compute rewards per row (NumPy rejects ragged arrays).
+            l_rewards = [(-1 * np.multiply(reward, prob)).tolist()
+                         for reward, prob in zip(model_inputs['reward'], model_inputs['probability'])]
             summary_train_loss, summary_valid_loss = model.train(
                 session, questions, answers, train_op, total_cost, self.data_manager, rewards=l_rewards,
                 min_valid_loss=min_game_loss)

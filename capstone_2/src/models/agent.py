@@ -2,7 +2,8 @@
 import logging
 import os
 import numpy as np
-import tensorflow as tf
+import tensorflow.compat.v1 as tf
+from src.models import seq2seq_ops
 from src.models.data_manager import DataManager
 from src.models.seqtoseq_model import SeqToSeqModel
 
@@ -95,8 +96,9 @@ class PolicyAgent:
             # Model Graph Variables
             self.seq2seq_model.model_graph_vars(self.data_manager)
 
-            # Create Encoder
-            encoder_output, encoder_state = self.seq2seq_model._get_encoder(input_data, input_sequence_length)
+            # Create Encoder (no dropout: used for beam search and the information-flow reward)
+            encoder_output, encoder_state = self.seq2seq_model._get_encoder(
+                input_data, input_sequence_length, training=False)
 
             # Create Decoder for Training
             train_logits = self.seq2seq_model._get_decoder_train(
@@ -108,7 +110,7 @@ class PolicyAgent:
                                         self.seq2seq_model.max_sequence_length, dtype=tf.float32)
 
                 # Loss function
-                cost = tf.contrib.seq2seq.sequence_loss(
+                cost = seq2seq_ops.sequence_loss(
                     train_logits,
                     targets,
                     mask)
