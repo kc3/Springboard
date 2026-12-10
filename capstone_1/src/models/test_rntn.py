@@ -11,7 +11,8 @@ import random
 from src.features.tree import Tree
 from src.models.rntn import RNTN
 from src.models.data_manager import DataManager
-import tensorflow as tf
+import tensorflow.compat.v1 as tf
+tf.disable_v2_behavior()
 
 
 class TestRNTN(object):
